@@ -1,163 +1,159 @@
 import pandas as pd
 import requests
 import streamlit as st
-import time
+import numpy as np
 
-# ---------------- CONFIG ---------------- #
+# ---------------- CONFIG (As per your request) ---------------- #
 
 MODEL = "google/gemma-2b-it"
 API_URL = f"https://router.huggingface.co/models/{MODEL}"
-
 HEADERS = {
     "Authorization": "Bearer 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"
 }
 
-
 # ---------------- FALLBACK LOGIC ---------------- #
 
-def rule_based_rca(question, df):
-    if df.empty:
-        return "No data available."
+def rule_based_rca(df_subset):
+    """
+    Deterministic logic to ensure the user always gets an answer 
+    even if the API is down or the token expires.
+    """
+    if df_subset.empty:
+        return "No data available for this selection."
 
-    scores = {}
-
-    oos_rate = df["OOS_darkstores"].mean()
-    price_gap = (df["discounted_selling_price"] - df["benchmark_selling_price"]).mean()
-    demand_gap = df["total_orders"].mean() - df["units_sold_l30d_drr"].mean()
-    expired = df["expired_pos"].sum()
-    doh = df["doh"].mean()
-    lead = df["average_lead_time"].mean()
-
-    # 🎯 STOCK ISSUE SCORE
-    if oos_rate > 0.3:
-        scores["Stockout issue"] = oos_rate * 2
-    elif oos_rate > 0.1:
-        scores["Moderate stock issue"] = oos_rate
-
-    # 🎯 COVERAGE ISSUE
-    if doh < lead:
-        scores["Insufficient stock coverage"] = (lead - doh)
-
-    # 🎯 PRICING ISSUE
+    # Get the latest state
+    latest = df_subset.iloc[-1]
+    
+    # Check for OOS (Stockout)
+    if latest["OOS_darkstores"] > 0.2: # More than 20% stores OOS
+        return "Insight: Sales are likely down due to high Stockouts (OOS) at darkstores. Inventory is not reaching the customer."
+    
+    # Check for Pricing issues
+    price_gap = latest["discounted_selling_price"] - latest["benchmark_selling_price"]
     if price_gap > 0:
-        scores["Overpriced vs competitors"] = price_gap
+        return f"Insight: You are currently priced {price_gap:.2f} units higher than competitors, which is driving customers away."
+    
+    # Check for Lead Time/DOH issues
+    if latest["doh"] < latest["average_lead_time"]:
+        return "Insight: Stock coverage (DOH) is lower than Lead Time. You are at high risk of a complete stockout soon."
 
-    # 🎯 DEMAND ISSUE
-    if demand_gap < 0:
-        scores["Demand drop"] = abs(demand_gap)
+    return "Insight: Metrics appear stable. Check for external factors like seasonality or marketing changes."
 
-    # 🎯 SUPPLY ISSUE
-    if expired > 0:
-        scores["Supply chain issue"] = expired
-
-    if not scores:
-        return "No major operational issues detected."
-
-    # 🔥 Pick TOP 1 cause
-    top_issue = max(scores, key=scores.get)
-
-    # 🎯 Map to explanation
-    explanations = {
-        "Stockout issue": "High stockout levels across stores are the primary cause of lost sales.",
-        "Moderate stock issue": "Stock availability issues are impacting performance.",
-        "Insufficient stock coverage": "Stock levels are insufficient relative to lead time, risking outages.",
-        "Overpriced vs competitors": "Product is priced higher than competitors, reducing demand.",
-        "Demand drop": "Demand has declined compared to historical trends.",
-        "Supply chain issue": "Supply chain inefficiencies (expired POs) are affecting availability."
-    }
-
-    return explanations[top_issue]
 # ---------------- LLM FUNCTION ---------------- #
 
-def ask_llm(question, context, df):
+def ask_llm(question, context):
+    """
+    Sends the business context and question to Google Gemma-2b-it.
+    """
     prompt = f"""
-You are a business analyst.
+<start_of_turn>user
+You are a Senior Quick Commerce Business Analyst. 
+Analyze the following data and answer the question concisely (max 2 sentences).
 
-Answer concisely using the data.
+Data:
+{context}
 
 Question: {question}
-Data: {context}
+<end_of_turn>
+<start_of_turn>model
 """
 
     payload = {
         "inputs": prompt,
         "parameters": {
-            "max_new_tokens": 120,
-            "temperature": 0.3
+            "max_new_tokens": 100,
+            "temperature": 0.2, # Low temperature for factual consistency
+            "return_full_text": False
         }
     }
 
     try:
-        response = requests.post(API_URL, headers=HEADERS, json=payload, timeout=20)
-
-        if response.status_code != 200:
-            raise Exception(f"HTTP {response.status_code}")
-
-        result = response.json()
-
-        if isinstance(result, list):
-            return result[0].get("generated_text", "").strip()
-
-        raise Exception("Invalid response")
-
+        response = requests.post(API_URL, headers=HEADERS, json=payload, timeout=10)
+        
+        if response.status_code == 200:
+            result = response.json()
+            # Handle list response from Hugging Face
+            if isinstance(result, list) and len(result) > 0:
+                return result[0].get("generated_text", "").strip()
+            return result.get("generated_text", "").strip()
+        else:
+            return None # Trigger fallback
     except Exception:
-        # 🔥 FALLBACK (never fail)
-        return rule_based_rca(question, df)
+        return None # Trigger fallback
 
+# ---------------- CONTEXT BUILDER ---------------- #
 
-# ---------------- CONTEXT ---------------- #
+def build_context(df_subset):
+    if df_subset.empty:
+        return "No data."
 
-def build_context(df):
-    if df.empty:
-        return "No data available."
+    # Get the most recent record
+    latest = df_subset.iloc[-1]
+    
+    context = (
+        f"- Product: {latest['product_name']} in {latest['city_name']}\n"
+        f"- Current Stock: {latest['stock_at_darkstores']} units\n"
+        f"- Days of Hand (DOH): {latest['doh']:.1f} days\n"
+        f"- Lead Time: {latest['average_lead_time']} days\n"
+        f"- OOS Rate: {latest['OOS_darkstores']*100:.1f}%\n"
+        f"- Our Price: {latest['discounted_selling_price']}\n"
+        f"- Competitor Price: {latest['benchmark_selling_price']}\n"
+        f"- Expired POs: {latest['expired_pos']}"
+    )
+    return context
 
-    return f"""
-Avg Orders: {df['total_orders'].mean():.2f}
-DOH: {df['doh'].mean():.2f}
-Lead Time: {df['average_lead_time'].mean():.2f}
-OOS: {df['OOS_darkstores'].mean():.2f}
-Price Gap: {(df['discounted_selling_price'] - df['benchmark_selling_price']).mean():.2f}
-Expired POs: {df['expired_pos'].sum()}
-"""
+# ---------------- STREAMLIT UI ---------------- #
 
+def run_app():
+    st.set_page_config(page_title="Quick Commerce RCA Tool", layout="wide")
+    st.title("📊 Root Cause Analysis (LLM + Rules)")
+    st.markdown("Analyze performance issues for specific products and cities.")
 
-# ---------------- STREAMLIT ---------------- #
+    # Load Data
+    try:
+        df = pd.read_csv("data.csv")
+        df["date"] = pd.to_datetime(df["date"])
+    except Exception as e:
+        st.error(f"Could not load data.csv: {e}")
+        return
 
-def run_app(df):
-    st.title("📊 Quick Commerce RCA Tool")
+    # Sidebar Filters
+    st.sidebar.header("Filters")
+    selected_city = st.sidebar.selectbox("Select City", sorted(df["city_name"].unique()))
+    selected_product = st.sidebar.selectbox("Select Product", sorted(df["product_name"].unique()))
 
-    city = st.selectbox("City", sorted(df["city_name"].unique()))
-    product = st.selectbox("Product", sorted(df["product_name"].unique()))
+    # Filtered Data
+    subset = df[(df["city_name"] == selected_city) & (df["product_name"] == selected_product)]
 
-    question = st.selectbox("Question", [
-        "Why did sales drop?",
-        "Which products are at risk of stockout?",
-        "Where are we overpriced?",
-        "Which supply issues exist?",
-        "What should I prioritize today?"
+    # Question Selection
+    question = st.selectbox("What would you like to know?", [
+        "Why did sales drop for this product?",
+        "Are we at risk of running out of stock?",
+        "How is our pricing affecting performance?",
+        "Are there any supply chain bottlenecks?",
+        "What should be my #1 priority for this product?"
     ])
 
-    if st.button("Analyze"):
-        subset = df[
-            (df["city_name"] == city) &
-            (df["product_name"] == product)
-        ]
+    if st.button("Generate Insight"):
+        with st.spinner("Analyzing data..."):
+            # 1. Build Context
+            context = build_context(subset)
+            
+            # 2. Get LLM Answer
+            answer = ask_llm(question, context)
+            
+            # 3. If LLM Fails or returns empty, use Rule-based fallback
+            if not answer or len(answer) < 5:
+                st.warning("⚠️ LLM API unavailable. Using Rule-Based Fallback Engine.")
+                answer = rule_based_rca(subset)
 
-        context = build_context(subset)
+            # Display Results
+            st.subheader("Actionable Insight")
+            st.success(answer)
 
-        st.subheader("Data Summary")
-        st.code(context)
-
-        answer = ask_llm(question, context, subset)
-
-        st.subheader("Insight")
-        st.success(answer)
-
-
-# ---------------- MAIN ---------------- #
+            # Show Data Evidence
+            st.subheader("Data Summary (Last 7 Days)")
+            st.dataframe(subset.tail(7)[["date", "total_orders", "OOS_darkstores", "doh", "discounted_selling_price"]])
 
 if __name__ == "__main__":
-    df = pd.read_csv("data.csv")
-    df["date"] = pd.to_datetime(df["date"])
-
-    run_app(df)
+    run_app()
